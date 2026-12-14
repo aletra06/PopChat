@@ -2251,13 +2251,9 @@ if CommandLine.arguments.contains("--smoke-attach-caps") {
 
 // Drop-target laws (no GUI, no network): .build/debug/PopChat --smoke-drop
 //
-// "Drag a fresh screenshot in" is a FILE-PROMISE drag: the PNG doesn't exist
-// on disk until the destination receives the promise, so the old URL-only
-// `.dropDestination(for: URL.self)` ignored it — that was the bug. In-process
-// promise RESOLUTION cannot be simulated (the pasteboard server never calls a
-// source back inside its own process — verified while writing this), so the
-// promise law checks acceptance and that the receive was initiated; a live
-// screenshot-thumbnail drag is the end-to-end check.
+// AppKit only allows receivePromisedFiles within a real drag session.
+// Exercise the actual pasteboard, routing and destination creation here,
+// replacing only the final handoff to the drag service.
 if CommandLine.arguments.contains("--smoke-drop") {
     MainActor.assumeIsolated {
         func fail(_ message: String) -> Never {
@@ -2303,20 +2299,26 @@ if CommandLine.arguments.contains("--smoke-drop") {
             fail("not registered for \(type.rawValue)")
         }
 
-        // 2. A promise-only drag (the screenshot thumbnail) is accepted and
-        //    initiates a receive; nothing attaches synchronously.
+        // A promise-only drag must reach the receiver exactly once.
+        var destinations: [URL] = []
+        func recordPromises(_ receivers: [NSFilePromiseReceiver], at destination: URL) {
+            guard receivers.count == 1 else { fail("expected one promised file") }
+            destinations.append(destination)
+        }
         let promiseSource = PromiseSource()
         let promisePasteboard = scratchPasteboard("promise")
         guard promisePasteboard.writeObjects([NSFilePromiseProvider(fileType: "public.png", delegate: promiseSource)]) else {
             fail("couldn't write a file promise to the scratch pasteboard")
         }
         guard view.accepts(promisePasteboard) else { fail("a file-promise drag is not accepted") }
-        guard view.handleDrop(from: promisePasteboard) else { fail("a file-promise drop was not handled") }
+        guard view.handleDrop(from: promisePasteboard, receivePromises: recordPromises) else { fail("a file-promise drop was not handled") }
         guard model.pendingAttachments.isEmpty else { fail("a promise drop attached synchronously — it must wait for the promised file") }
-        guard let promiseDestination = view.lastPromiseDestination,
+        guard destinations.count == 1, let promiseDestination = destinations.first,
               FileManager.default.fileExists(atPath: promiseDestination.path) else {
             fail("a promise drop did not initiate a receive into a destination directory")
         }
+
+        try? FileManager.default.removeItem(at: promiseDestination)
 
         // 3. A plain file-URL drag still attaches end-to-end.
         let textURL = FileManager.default.temporaryDirectory
@@ -2358,12 +2360,12 @@ if CommandLine.arguments.contains("--smoke-drop") {
             NSFilePromiseProvider(fileType: "public.png", delegate: promiseSource),
             image,
         ]) else { fail("couldn't write the mixed drag") }
-        guard view.handleDrop(from: mixedPasteboard) else { fail("the mixed drop was not handled") }
+        guard view.handleDrop(from: mixedPasteboard, receivePromises: recordPromises) else { fail("the mixed drop was not handled") }
         pump(timeout: 5, until: { !model.pendingAttachments.isEmpty }, what: "the mixed-drop attachment")
         guard model.pendingAttachments.count == 1, case .text = model.pendingAttachments[0].content else {
             fail("a drag carrying a file URL must attach the file, not the image data")
         }
-        guard view.lastPromiseDestination == promiseDestination else {
+        guard destinations.count == 1 else {
             fail("a drag carrying a file URL must not also receive its file promise")
         }
 
@@ -2373,7 +2375,7 @@ if CommandLine.arguments.contains("--smoke-drop") {
         guard !view.accepts(stringPasteboard) else { fail("a text-only drag must not be accepted") }
         guard !view.handleDrop(from: stringPasteboard) else { fail("a text-only drop must not be handled") }
 
-        print("OK: promise accepted + receive initiated, file URL and raw image attach, URL-first priority, text refused")
+        print("OK: promise routed to receiver, file URL and raw image attach, URL-first priority, text refused")
         exit(0)
     }
 }

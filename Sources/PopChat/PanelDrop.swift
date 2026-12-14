@@ -24,11 +24,6 @@ final class PanelDropView: NSView {
     var onFileURLs: (([URL]) -> Void)?
     var onImage: ((NSImage) -> Void)?
     var onError: ((String) -> Void)?
-    /// Where the last promise drop is being written; read by `--smoke-drop`
-    /// (in-process promise RESOLUTION can't be simulated — the pasteboard
-    /// server never calls a source back inside its own process — so the
-    /// harness verifies the receive was initiated).
-    private(set) var lastPromiseDestination: URL?
 
     /// Promised-file reader blocks land here; Apple documents the main queue
     /// as the wrong place (the copy can take as long as the source needs).
@@ -67,7 +62,10 @@ final class PanelDropView: NSView {
             || NSImage.canInit(with: pasteboard)
     }
 
-    func handleDrop(from pasteboard: NSPasteboard) -> Bool {
+    func handleDrop(
+        from pasteboard: NSPasteboard,
+        receivePromises: (([NSFilePromiseReceiver], URL) -> Void)? = nil
+    ) -> Bool {
         if let urls = pasteboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
@@ -78,7 +76,8 @@ final class PanelDropView: NSView {
         if let receivers = pasteboard.readObjects(
             forClasses: [NSFilePromiseReceiver.self], options: nil
         ) as? [NSFilePromiseReceiver], !receivers.isEmpty {
-            receive(receivers)
+            guard let destination = makePromiseDestination() else { return false }
+            (receivePromises ?? receive)(receivers, destination)
             return true
         }
         if let image = NSImage(pasteboard: pasteboard) {
@@ -88,7 +87,7 @@ final class PanelDropView: NSView {
         return false
     }
 
-    private func receive(_ receivers: [NSFilePromiseReceiver]) {
+    private func makePromiseDestination() -> URL? {
         let destination = FileManager.default.temporaryDirectory
             .appendingPathComponent("PopChat-drops", isDirectory: true)
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -96,11 +95,14 @@ final class PanelDropView: NSView {
             try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         } catch {
             onError?("Couldn't receive the dropped file: \(error.localizedDescription)")
-            return
+            return nil
         }
-        lastPromiseDestination = destination
+        return destination
+    }
+
+    private func receive(_ receivers: [NSFilePromiseReceiver], at destination: URL) {
         for receiver in receivers {
-            receiver.receivePromisedFiles(atDestination: destination, options: [:], operationQueue: promiseQueue) { url, error in
+            receiver.receivePromisedFiles(atDestination: destination, options: [:], operationQueue: promiseQueue) { [weak self] url, error in
                 Task { @MainActor [weak self] in
                     if let error {
                         self?.onError?("Couldn't receive the dropped file: \(error.localizedDescription)")
