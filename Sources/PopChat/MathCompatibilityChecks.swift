@@ -71,6 +71,18 @@ let mathCompatibilityCases: [(String, String)] = [
 ];
 
 func checkMathCompatibility(_ log: inout CheckLog) {
+    // Both styles have identical metrics for these simple expressions.
+    // A nonempty image alone used to pass even when only "x" survived.
+    for latex in ["x+1", "x - 1", "x > 0", "a + b = c", #"x\in\mathbb{R}"#, #"X\sim\operatorname{Bin}(n,p)"#] {
+        let name = "inline math paints both sides of \(latex)"
+        guard let inline = MarkdownRenderer.mathImage(latex, fontSize: 25, display: false),
+              let display = MarkdownRenderer.mathImage(latex, fontSize: 25, display: true) else {
+            log.check(name, false)
+            continue
+        }
+        let ink = mathImageInkCount(inline)
+        log.check(name, inline.size == display.size && ink > 0 && ink == mathImageInkCount(display))
+    }
     for (name, latex) in mathCompatibilityCases {
         let image = MarkdownRenderer.mathImage(latex, fontSize: 20, display: true)
         log.check("math compatibility: \(name)", image.map(mathImageHasInk) ?? false)

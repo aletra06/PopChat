@@ -50,7 +50,12 @@ class NativeSVG extends SVG {
 const factory = new SvgWrapperFactory();
 factory.setNodeClass('mtable', NativeTable);
 MathJaxTexFont.addExtension(MathJaxMhchemFontExtension);
-const output = new NativeSVG({ fontData: MathJaxTexFont, fontCache: 'none', wrapperFactory: factory });
+const output = new NativeSVG({
+  fontData: MathJaxTexFont, fontCache: 'none', wrapperFactory: factory,
+  // Browser line breaking emits sibling SVGs at operators. AppKit needs one
+  // complete image per attachment, including everything after the first break.
+  linebreaks: { inline: false },
+});
 const packages = [
   'base', 'ams', 'amscd', 'bbox', 'boldsymbol', 'braket', 'cancel', 'cases',
   'color', 'configmacros', 'enclose', 'extpfeil', 'gensymb', 'mathtools', 'mhchem',
@@ -85,8 +90,9 @@ export function render(source, fontSize, display, color) {
     });
     const document = mathjax.document('', { InputJax: input, OutputJax: output });
     const node = document.convert(source, { display, em: fontSize, ex: fontSize / 2, containerWidth: 100000 });
-    const svg = adaptor.tags(node, 'svg')[0];
-    if (!svg) return null;
+    const roots = adaptor.childNodes(node).filter(child => adaptor.kind(child) === 'svg');
+    if (roots.length !== 1) return null;
+    const [svg] = roots;
     const bounds = adaptor.getAttribute(svg, 'viewBox').split(/\s+/).map(Number);
     const width = bounds[2] * fontSize / 1000;
     const height = bounds[3] * fontSize / 1000;

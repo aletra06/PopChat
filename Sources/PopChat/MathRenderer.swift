@@ -58,6 +58,7 @@ enum MathRenderer {
             return nil
         }
         image.size = NSSize(width: width, height: height)
+        image.accessibilityDescription = latex
         let rendering = Rendering(image: image, descent: descent)
         cache.setObject(Entry(rendering), forKey: key, cost: svg.utf8.count)
         return rendering
