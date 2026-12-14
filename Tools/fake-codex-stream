@@ -17,6 +17,12 @@ required itemId, items carry their required id):
 """
 import sys, json, time
 
+# Mirror Codex's launch-time rejection and keep local image reads disabled.
+if any(arg.startswith("tools_view_image=") for arg in sys.argv[1:]):
+    sys.exit("unknown configuration field `tools_view_image` for -c/--config")
+if ("--disable", "view_image") not in zip(sys.argv[1:], sys.argv[2:]):
+    sys.exit("expected --disable view_image")
+
 def send(obj):
     sys.stdout.write(json.dumps(obj) + "\n")
     sys.stdout.flush()

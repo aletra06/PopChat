@@ -2775,10 +2775,13 @@ private actor CodexRefreshProbe {
         return CodexAppServerClient.Inspection(
             email: "fake@example.test",
             plan: "test",
-            models: includeModels ? ["fake-model"] : [],
-            defaultModel: includeModels ? "fake-model" : nil,
-            supportedEfforts: includeModels ? ["fake-model": ["low", "high"]] : [:],
-            defaultEfforts: includeModels ? ["fake-model": "low"] : [:]
+            models: includeModels ? ["gpt-6.3-astra", "gpt-6.2-sol"] : [],
+            defaultModel: includeModels ? "gpt-6.3-astra" : nil,
+            supportedEfforts: includeModels ? [
+                "gpt-6.3-astra": ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                "gpt-6.2-sol": ["low", "high"],
+            ] : [:],
+            defaultEfforts: includeModels ? ["gpt-6.3-astra": "medium", "gpt-6.2-sol": "low"] : [:]
         )
     }
 }
@@ -2803,7 +2806,8 @@ if CommandLine.arguments.contains("--smoke-codex-refresh-coalescing") {
         let store = ProviderStore()
         let provider = ProviderStore.codexAppServerPreset()
         store.providers = [provider]
-        store.selectedID = provider.id
+        store.knownModels[provider.id] = ["gpt-6.2-sol"]
+        store.select(provider.id, model: "gpt-6.2-sol")
         let probe = CodexRefreshProbe()
         async let first: Void = store.refreshCodexAppServer(
             includeModels: true,
@@ -2822,10 +2826,15 @@ if CommandLine.arguments.contains("--smoke-codex-refresh-coalescing") {
         let calls = await probe.calls
         let ready: Bool
         if case .ready = store.codexAppServerStatus { ready = true } else { ready = false }
-        let passed = calls == 1
+        let refreshed = calls == 1
             && ready
-            && store.knownModels[provider.id] == ["fake-model"]
+            && store.knownModels[provider.id] == ["gpt-6.3-astra", "gpt-6.2-sol"]
+            && store.selectedProvider?.defaultModel == "gpt-6.3-astra"
+            && store.currentModel == "gpt-6.2-sol"
             && !store.fetchingProviders.contains(provider.id)
+        store.select(provider.id, model: "gpt-6.3-astra", effort: "persistent")
+        let config = store.currentConfig()
+        let passed = refreshed && config?.model == "gpt-6.3-astra" && config?.reasoningEffort == "persistent"
         print("refresh-calls=\(calls) ready=\(ready) \(passed ? "PASS" : "FAIL")")
         restore()
         exit(passed ? 0 : 1)
