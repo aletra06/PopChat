@@ -40,34 +40,40 @@ fi
 swift build -c "$CONFIG" --scratch-path "$SCRATCH" --build-system native ${SDK:+--sdk "$SDK"}
 
 BIN="$SCRATCH/$CONFIG/PopChat"
-APP="dist/PopChat.app"
+# Synced folders can attach FinderInfo to the app and nested bundles while
+# they are being assembled. Sign a clean copy before moving it into dist.
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+APP="$STAGE/PopChat.app"
 
-rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/PopChat"
-cp Resources/Info.plist "$APP/Contents/Info.plist"
-cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # CFBundleIconFile
+cp -X "$BIN" "$APP/Contents/MacOS/PopChat"
+cp -X Resources/Info.plist "$APP/Contents/Info.plist"
+cp -X Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # CFBundleIconFile
 
 # Copy the current resource bundles explicitly. Old dependencies can leave stale
 # bundles in the build directory after removal from Package.swift.
 for BUNDLE in PopChat_PopChat KeyboardShortcuts_KeyboardShortcuts Highlighter_Highlighter; do
-    cp -R "$SCRATCH/$CONFIG/$BUNDLE.bundle" "$APP/Contents/Resources/"
+    cp -RX "$SCRATCH/$CONFIG/$BUNDLE.bundle" "$APP/Contents/Resources/"
 done
 
 if [ "$SIGN_ID" = "-" ]; then
     codesign --force --sign - "$APP"
-    echo "Built $APP (ad-hoc signed)"
 else
     # The nested *.bundle payloads are resource-only (localizations, math fonts, a
     # privacy manifest) — no Mach-O inside, so the app's own signature seals them and
     # signing them individually just fails on the ones lacking an Info.plist.
     codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP"
-    codesign --verify --strict --deep --verbose=2 "$APP"
-    echo "Built $APP (signed: $SIGN_ID)"
 fi
+codesign --verify --strict --deep --verbose=2 "$APP"
+mkdir -p dist
+rm -rf dist/PopChat.app
+mv "$APP" dist/
+APP="dist/PopChat.app"
 # From INSIDE the assembled app, because that is the only place the check means
 # anything: the dependencies' Bundle.module accessors never look in Contents/Resources
 # (see Sources/PopChatBundleShim), and a copy that ran fine from .build/ shipped a
 # DMG that crashed on the first hotkey recorder or LaTeX message everywhere else.
 "$APP/Contents/MacOS/PopChat" --smoke-bundles
+echo "Built $APP"
 echo "Run with: open $APP"
