@@ -31,13 +31,9 @@ struct ConversationMeta: Identifiable, Equatable {
 /// One JSON file per conversation in Application Support. Forked conversations
 /// form a tree: a fork's file stores a parent pointer plus only the messages
 /// added after the fork, so shared history is never duplicated on disk. The
-/// full transcript is resolved by walking the parent chain. Deleting or pruning
-/// a parent first materializes its direct children (their files absorb the
-/// shared prefix and become standalone), so forks are never silently orphaned.
-/// Capped at `maxStored` conversations; oldest are pruned.
+/// full transcript is resolved by walking the parent chain. An explicit delete
+/// first materializes direct children so their shared prefix survives.
 enum ConversationStore {
-    static let maxStored = 50
-
     /// Test hook: smoke harnesses point this at a scratch directory so synthetic
     /// conversations never touch the user's real history.
     nonisolated(unsafe) static var overrideDirectory: URL?
@@ -110,7 +106,7 @@ enum ConversationStore {
 
     /// Direct children of `id` absorb the shared prefix and become standalone
     /// roots. Call before a conversation's transcript stops being able to serve
-    /// them — deletion, pruning, or a truncation that cuts away a fork point.
+    /// them through explicit deletion or truncation past a fork point.
     static func materializeChildren(of id: UUID) {
         let all = loadAll()
         for child in all.values where child.parentID == id {
@@ -166,11 +162,8 @@ enum ConversationStore {
     /// Every stored conversation's resolved transcript, flattened to one
     /// searchable string each, for the history popover's content search.
     ///
-    /// A full linear read, deliberately: the store is capped at `maxStored`, so
-    /// this is a bounded scan rather than an index that can drift out of sync
-    /// with the files. It is also why the popover builds it OFF the main actor
-    /// after presenting — decoding fifty transcripts is milliseconds, but not
-    /// zero, and the popover's designed pop-in must never wait on it.
+    /// The history popover builds this off the main actor after presenting
+    /// and caches it until a chat changes.
     ///
     /// Reasoning is excluded: it lives behind a collapsed disclosure, so a hit
     /// there would send the user to a chat with nothing visibly matching.
@@ -203,11 +196,11 @@ enum ConversationStore {
         return excerpt
     }
 
-    /// Newest first, snippets from the fully-resolved transcript. Also prunes
-    /// storage beyond `maxStored` (materializing children of pruned parents).
+    /// Launch and history both call this. Listing chats must be read-only,
+    /// regardless of how many conversations are on disk.
     static func listRecent() -> [ConversationMeta] {
         let (all, resolved) = loadAllResolved()
-        var metas = all.values.map { conversation in
+        return all.values.map { conversation in
             ConversationMeta(
                 id: conversation.id,
                 title: conversation.title,
@@ -215,15 +208,6 @@ enum ConversationStore {
                 snippet: ConversationMeta.snippet(for: resolved[conversation.id] ?? conversation.messages),
                 isFork: conversation.parentID != nil
             )
-        }
-        metas.sort { $0.updatedAt > $1.updatedAt }
-        for stale in metas.dropFirst(maxStored) {
-            guard let conversation = all[stale.id] else { continue }
-            for child in all.values where child.parentID == conversation.id {
-                materialize(child, in: all)
-            }
-            delete(id: stale.id)
-        }
-        return Array(metas.prefix(maxStored))
+        }.sorted { $0.updatedAt > $1.updatedAt }
     }
 }

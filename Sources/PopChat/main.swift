@@ -599,6 +599,10 @@ if CommandLine.arguments.contains("--smoke-chatgpt")
 
 // Conversation persistence round-trip check (no network, no UI).
 if CommandLine.arguments.contains("--smoke-persist") {
+    let scratch = FileManager.default.temporaryDirectory
+        .appendingPathComponent("popchat-persist-\(UUID().uuidString)", isDirectory: true)
+    ConversationStore.overrideDirectory = scratch
+    var log = CheckLog()
     let conversation = Conversation(
         id: UUID(),
         title: "Persistence test",
@@ -611,15 +615,16 @@ if CommandLine.arguments.contains("--smoke-persist") {
     ConversationStore.save(conversation)
     let list = ConversationStore.listRecent()
     let loaded = ConversationStore.load(id: conversation.id)
-    print("listCount=\(list.count) firstTitle=\(list.first?.title ?? "-") loadedMessages=\(loaded?.messages.count ?? -1) roundTripText=\(loaded?.messages.last?.text ?? "-")")
+    log.check("saved conversation appears in history", list.map(\.id) == [conversation.id])
+    log.check("messages survive reload", loaded?.messages.map(\.text) == ["hello", "world"])
     ConversationStore.delete(id: conversation.id)
-    print("afterDelete=\(ConversationStore.listRecent().filter { $0.id == conversation.id }.count)")
+    log.check("explicit delete removes the conversation", ConversationStore.listRecent().isEmpty)
 
     // Fork tree round-trip: tail-only storage, chain resolution, and
     // materialization of children when the parent is deleted.
     let sharedTip = ChatMessage(role: .assistant, text: "shared tip")
     let parent = Conversation(
-        id: UUID(), title: "Fork parent", updatedAt: Date(),
+        id: UUID(), title: "Fork parent", updatedAt: Date().addingTimeInterval(-3600),
         messages: [ChatMessage(role: .user, text: "root q"), sharedTip,
                    ChatMessage(role: .user, text: "parent-only followup")]
     )
@@ -631,12 +636,29 @@ if CommandLine.arguments.contains("--smoke-persist") {
     ConversationStore.save(parent)
     ConversationStore.save(child)
     let resolved = ConversationStore.loadResolved(id: child.id)
-    print("forkResolved=\(resolved?.messages.count ?? -1) missingParent=\(resolved?.missingParent ?? true) tailOnDisk=\(ConversationStore.load(id: child.id)?.messages.count ?? -1)")
+    log.check("fork resolves the shared prefix", resolved?.messages.count == 3 && resolved?.missingParent == false)
+    log.check("fork stores only its tail", ConversationStore.load(id: child.id)?.messages.count == 1)
+
+    // Both launch and reopening history read this list. Neither may expire
+    // older chats or rewrite their children when a session grew past 50.
+    for i in 1...65 {
+        ConversationStore.save(Conversation(
+            id: UUID(), title: "Chat \(i)", updatedAt: Date().addingTimeInterval(-Double(i)),
+            messages: [ChatMessage(role: .user, text: "Prompt \(i)")]
+        ))
+    }
+    let chats = ConversationStore.listRecent()
+    log.check("history includes all 67 chats, newest first", chats.count == 67 && chats.last?.id == parent.id)
+    log.check("reading history twice leaves every chat intact", ConversationStore.listRecent() == chats &&
+              ConversationStore.fullTextIndex().count == 67 && ConversationStore.load(id: parent.id) != nil)
+    log.check("reading history preserves fork links", ConversationStore.load(id: child.id)?.parentID == parent.id)
+
     ConversationStore.deleteMaterializingChildren(id: parent.id)
     let materialized = ConversationStore.load(id: child.id)
-    print("afterParentDelete standalone=\(materialized?.parentID == nil) messages=\(materialized?.messages.count ?? -1)")
-    ConversationStore.delete(id: child.id)
-    exit(0)
+    log.check("explicit parent delete preserves fork contents",
+              materialized?.parentID == nil && materialized?.messages.map(\.text) == ["root q", "shared tip", "diverged"])
+    try? FileManager.default.removeItem(at: scratch)
+    log.finish()
 }
 
 // Re-running the last turn (no network, no UI): Retry and Edit prompt both

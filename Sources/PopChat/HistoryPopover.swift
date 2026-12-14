@@ -37,7 +37,7 @@ struct HistoryPopover: View {
     @State private var fullText: [UUID: String] = [:]
     /// The filter applied, computed ONCE per change. Every consumer — the empty
     /// check, the row list, and the height sum that must agree with it — reads
-    /// this. Recomputing per access meant matching all fifty transcripts about
+    /// this. Recomputing per access meant matching every transcript about
     /// seven times per keystroke, and once more on every hover.
     @State private var results: [Result] = []
 

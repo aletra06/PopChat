@@ -1,5 +1,7 @@
 # Fork context
 
+Opening PopChat and listing history are read-only operations on saved chats. Older builds deleted all but the 50 newest chats during these reads. Keep history and search available for every saved conversation. Run `--smoke-persist` to check this in an isolated store, including forks and explicit deletion.
+
 This fork adds readable chat text for high-resolution Mac displays. The upstream repository is `lec77/PopChat`; this fork is `aletra06/PopChat`.
 
 `ChatTextSize` stores the size in UserDefaults. `ChatView` observes it and passes it through the SwiftUI environment, including through the existing Equatable message rows. Text render caches include the size. The composer updates its native font without replacing its text, preserving selection and IME composition.
