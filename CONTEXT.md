@@ -14,7 +14,9 @@ Window placement uses an explicit default, initially migrated from the old remem
 
 Sending a prompt or hiding the panel dismisses the default-location action for the current position. Reopening keeps it dismissed; only dragging again makes it available at a new position.
 
-Math uses bundled MathJax in JavaScriptCore, with AppKit drawing its SVG output. Rendering works offline without a web view. Display equations accept `$$...$$` and `\[...\]`; inline equations accept `$...$` and `\(...\)`, including in tables. Code spans and fenced code stay literal. Unsupported LaTeX stays visible as source text. Long display equations scroll horizontally.
+Math uses bundled MathJax in JavaScriptCore, with AppKit drawing its SVG output. Rendering works offline without a web view. Display equations accept `$$...$$`, `\[...\]` and standalone AMS environments such as `align*`. Inline equations accept `$...$` and `\(...\)`, including in tables. MathJax must emit a single SVG per expression. With browser line breaks enabled, a native attachment could show only the part before the first operator.
+
+`MarkdownSyntax.swift` separates block parsing from the AppKit and SwiftUI rendering in `MarkdownText.swift`. Prose and tables share the scanner for equations, code spans and escapes. Code fences and copyable cards stay literal. Unsupported and unfinished equations retain their original delimiters. Inline attachments fit the line width, and display equations and tables can scroll horizontally when too wide. The `formatting` and `math-wide` transcript shots exercise these interactions.
 
 The generated renderer and font outlines live in `Sources/PopChat/Resources/MathJax`. Normal Swift builds use these checked-in resources. Read `Tools/MathRenderer/README.md` before changing the math packages or rebuilding the JavaScript bundle. `--smoke-math` checks common model output, native image pixels, source fallback and streaming prefixes.
 

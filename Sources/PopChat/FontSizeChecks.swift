@@ -10,6 +10,8 @@ func runFontSizeChecks() async -> Never {
     defaults.set(16.0, forKey: ChatTextSize.key)
     let scratch = installBenchmarkConversation(minLength: 1)
     let controller = PanelController(providerStore: ProviderStore(), shortcutStore: ShortcutStore())
+    // Keep this synthetic panel alive if another app takes focus mid-check.
+    controller.state.pinned = true
     controller.show()
     try? await Task.sleep(for: .seconds(1))
     guard let panel = NSApp.windows.first(where: { $0 is FloatingPanel }),
@@ -39,6 +41,8 @@ func runFontSizeChecks() async -> Never {
     panel.makeFirstResponder(editor)
     editor.insertText("Keep this draft", replacementRange: NSRange(location: NSNotFound, length: 0))
     editor.setSelectedRange(NSRange(location: 5, length: 4))
+    log.check("draft and selection are established before resizing",
+              editor.string == "Keep this draft" && editor.selectedRange() == NSRange(location: 5, length: 4))
     log.check("Command plus is handled by the panel", panel.performKeyEquivalent(with: key("+", modifiers: [.command, .shift])))
     try? await Task.sleep(for: .milliseconds(300))
     log.check("composer grows immediately", editor.font?.pointSize == 17)

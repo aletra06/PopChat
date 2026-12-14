@@ -1826,6 +1826,8 @@ if CommandLine.arguments.contains("--smoke-find") {
         let providerStore = ProviderStore()
         let shortcutStore = ShortcutStore()
         let controller = PanelController(providerStore: providerStore, shortcutStore: shortcutStore)
+        // Isolate Escape routing from the unrelated hide-on-focus-loss rule.
+        controller.state.pinned = true
         controller.show()
 
         func findField(in root: NSView?) -> NSTextField? {
@@ -2642,7 +2644,7 @@ if let shotIndex = CommandLine.arguments.firstIndex(of: "--shot"),
             )
                 .background(Color(nsColor: .windowBackgroundColor)))
             size = NSSize(width: 268, height: 190)
-        case "transcript", "math", "boxed", "math-compat", "math-gallery", "code":
+        case "transcript", "math", "boxed", "math-compat", "math-gallery", "math-wide", "formatting", "code":
             // A finished turn with thinking attached, so the reasoning
             // disclosure and the last row's Retry / Edit prompt actions can be
             // eyeballed without driving a live provider. A scratch store keeps
@@ -2655,27 +2657,41 @@ if let shotIndex = CommandLine.arguments.firstIndex(of: "--shot"),
             let scratch = FileManager.default.temporaryDirectory
                 .appendingPathComponent("popchat-shot-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
             ConversationStore.overrideDirectory = scratch
+            let example: (prompt: String, reply: String, height: CGFloat)
+            switch which {
+            case "math": example = ("What is the quadratic formula?", mathExample, 600)
+            case "boxed": example = ("Find the centre and radius.", boxedMathExample, 600)
+            case "math-compat": example = ("Show common mathematical notation.", mathCompatibilityExample, 600)
+            case "math-gallery": example = ("Show common mathematical notation.", mathGalleryExample, 1100)
+            case "math-wide": example = ("Compare two rolls of a die.", wideMathExample, 990)
+            case "formatting": example = ("What is the expected roll?", formattingExample, 1080)
+            case "code": example = ("Show me a BFS class in Python.", highlightingExample, 940)
+            default: example = ("Why is the sky blue?", "Shorter wavelengths scatter more in air, so blue light reaches your eyes from every direction.", 420)
+            }
             // Seeded the supported way — saved to the scratch store, then
             // resumed by ChatStore.init like every other transcript harness.
             // That also makes the shot exercise `adopt`, the restore reveal and
             // the round-trip decode of `reasoning`, rather than bypassing them.
             ConversationStore.save(Conversation(
-                id: UUID(), title: "Why is the sky blue?", updatedAt: Date(),
+                id: UUID(), title: example.prompt, updatedAt: Date(),
                 messages: [
-                    ChatMessage(role: .user, text: ["math-compat", "math-gallery"].contains(which) ? "Show common mathematical notation." : which == "code" ? "Show me a BFS class in Python." : which == "boxed" ? "Find the centre and radius." : which == "math" ? "What is the quadratic formula?" : "Why is the sky blue?"),
+                    ChatMessage(role: .user, text: example.prompt),
                     ChatMessage(
                         role: .assistant,
-                        text: which == "code" ? highlightingExample : which == "math-gallery" ? mathGalleryExample : which == "math-compat" ? mathCompatibilityExample : which == "boxed" ? boxedMathExample : which == "math" ? mathExample : "Shorter wavelengths scatter more in air, so blue light reaches your eyes from every direction.",
+                        text: example.reply,
                         reasoning: which != "transcript" ? nil : "**Considering the physics**\n\nRayleigh scattering goes as 1/λ⁴, so blue scatters far more than red.\n\nThe answer should stay short - this is a quick-chat panel."
                     ),
                 ]
             ))
             let chatStore = ChatStore(providerStore: store, shortcutStore: ShortcutStore())
-            content = NSHostingView(rootView: ChatView(
+            let transcript = NSHostingView(rootView: ChatView(
                 state: PanelState(), store: chatStore, providerStore: store,
                 shortcutStore: ShortcutStore(), onClose: {}
             ))
-            size = NSSize(width: which == "code" ? 680 : 560, height: which == "math-gallery" ? 1100 : which == "code" ? 940 : ["math", "boxed", "math-compat"].contains(which) ? 600 : 420)
+            // Match PanelController so long lines cannot widen the test window.
+            transcript.sizingOptions = []
+            content = transcript
+            size = NSSize(width: which == "code" ? 680 : 560, height: example.height)
         default:
             content = NSHostingView(rootView: SettingsView(
                 store: store, shortcutStore: ShortcutStore(),

@@ -7,170 +7,6 @@ import SwiftUI
 /// like a normal document. Code fences, blockquotes, tables and display math are
 /// split into their own styled blocks.
 enum MarkdownRenderer {
-    enum Segment {
-        case prose(String)
-        case code(language: String?, content: String)
-        case quote(String)
-        case table(header: [String], rows: [[String]])
-        case math(String)
-        /// Reusable content the model marked with <pasteable> tags (per the
-        /// default system prompt) — rendered as a dedicated copyable card.
-        case pasteable(title: String?, language: String?, content: String)
-
-        var isProse: Bool {
-            if case .prose = self { return true }
-            return false
-        }
-    }
-
-    /// Splits fences (an unclosed fence mid-stream renders as code), display
-    /// math, `>` blockquotes and pipe tables out of the prose flow.
-    static func segments(_ markdown: String) -> [Segment] {
-        var result: [Segment] = []
-        var prose: [String] = []
-
-        func flushProse() {
-            let text = prose.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { result.append(.prose(text)) }
-            prose = []
-        }
-
-        let lines = markdown.components(separatedBy: "\n")
-        var i = 0
-        while i < lines.count {
-            let line = lines[i]
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-
-            if trimmed.hasPrefix("```") {
-                flushProse()
-                let hint = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
-                var code: [String] = []
-                i += 1
-                while i < lines.count, !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                    code.append(lines[i])
-                    i += 1
-                }
-                result.append(.code(language: hint.isEmpty ? nil : hint, content: code.joined(separator: "\n")))
-                i += 1
-                continue
-            }
-
-            // Content is captured verbatim until the closing tag, so pasteable
-            // blocks may safely contain code fences (and fences may contain
-            // literal <pasteable> text — the fence branch above consumes it).
-            if trimmed.hasPrefix("<pasteable"), trimmed.hasSuffix(">") {
-                flushProse()
-                var title: String?
-                if let match = trimmed.range(of: #"title\s*=\s*"([^"]*)""#, options: .regularExpression) {
-                    let attribute = String(trimmed[match])
-                    if let open = attribute.firstIndex(of: "\""), let close = attribute.lastIndex(of: "\""), open < close {
-                        let value = String(attribute[attribute.index(after: open)..<close])
-                        title = value.isEmpty ? nil : value
-                    }
-                }
-                var content: [String] = []
-                i += 1
-                while i < lines.count, lines[i].trimmingCharacters(in: .whitespaces) != "</pasteable>" {
-                    content.append(lines[i])
-                    i += 1
-                }
-                result.append(.pasteable(
-                    title: title,
-                    language: pasteableAttribute("language", in: trimmed),
-                    content: content.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-                ))
-                i += 1
-                continue
-            }
-
-            if let delimiter = ["$$", #"\["#].first(where: { trimmed.hasPrefix($0) }) {
-                flushProse()
-                let close = delimiter == "$$" ? "$$" : #"\]"#
-                var math: [String] = []
-                var remainder = String(trimmed.dropFirst(delimiter.count))
-                while true {
-                    if let end = remainder.range(of: close) {
-                        math.append(String(remainder[..<end.lowerBound]))
-                        let trailing = String(remainder[end.upperBound...])
-                        result.append(.math(math.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)))
-                        prose.append(trailing)
-                        i += 1
-                        break
-                    }
-                    math.append(remainder)
-                    i += 1
-                    if i == lines.count {
-                        // A partial streamed block stays visible until its delimiter arrives.
-                        result.append(.math(math.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)))
-                        break
-                    }
-                    remainder = lines[i]
-                }
-                continue
-            }
-
-            if trimmed.hasPrefix(">") {
-                flushProse()
-                var quote: [String] = []
-                while i < lines.count {
-                    let quoteLine = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard quoteLine.hasPrefix(">") else { break }
-                    quote.append(String(quoteLine.dropFirst().drop(while: { $0 == " " })))
-                    i += 1
-                }
-                result.append(.quote(quote.joined(separator: "\n")))
-                continue
-            }
-
-            if trimmed.hasPrefix("|"), i + 1 < lines.count, isTableSeparator(lines[i + 1]) {
-                flushProse()
-                let header = tableCells(trimmed)
-                var rows: [[String]] = []
-                i += 2
-                while i < lines.count {
-                    let rowLine = lines[i].trimmingCharacters(in: .whitespaces)
-                    guard rowLine.hasPrefix("|") else { break }
-                    rows.append(tableCells(rowLine))
-                    i += 1
-                }
-                result.append(.table(header: header, rows: rows))
-                continue
-            }
-
-            prose.append(line)
-            i += 1
-        }
-        flushProse()
-        return result
-    }
-
-    private static func isTableSeparator(_ line: String) -> Bool {
-        let trimmed = line.trimmingCharacters(in: .whitespaces)
-        guard trimmed.hasPrefix("|"), trimmed.contains("-") else { return false }
-        return trimmed.allSatisfy { "|-: ".contains($0) }
-    }
-
-    private static func pasteableAttribute(_ name: String, in tag: String) -> String? {
-        let pattern = "\\b\(name)\\s*=\\s*([\"'])(.*?)\\1"
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: tag, range: NSRange(tag.startIndex..., in: tag)) else { return nil }
-        return (tag as NSString).substring(with: match.range(at: 2))
-    }
-
-    private static func tableCells(_ line: String) -> [String] {
-        // A norm, conditional probability or array inside math may contain |.
-        // Protect those expressions before splitting Markdown's cell separators.
-        let (source, parts) = extractInlineMath(line)
-        var cells = source.components(separatedBy: "|").map { cell in
-            parts.reduce(cell.trimmingCharacters(in: .whitespaces)) {
-                $0.replacingOccurrences(of: $1.token, with: $1.original)
-            }
-        }
-        if cells.first?.isEmpty == true { cells.removeFirst() }
-        if cells.last?.isEmpty == true { cells.removeLast() }
-        return cells
-    }
-
     // MARK: - Search
 
     /// The strings ⌘F searches, in the exact order their views render: prose and
@@ -187,27 +23,18 @@ enum MarkdownRenderer {
         case .quote(let quote): return [attributedProse(quote).string]
         case .code(_, let content): return [content]
         case .pasteable(_, _, let content): return [content]
-        case .table(let header, let rows): return header.map { tableCell($0).string } + rows.flatMap { $0.map { tableCell($0).string } }
-        case .math: return []
+        case .table(let header, let rows, _): return header.map { tableCell($0).string } + rows.flatMap { $0.map { tableCell($0).string } }
+        case .math(let formula): return formula.displayImage(fontSize: NSFont.systemFontSize) == nil ? [formula.source] : []
         }
     }
 
     /// A table cell's rendered text (inline markdown only). Lives here so search
     /// and rendering measure the same string.
     static func tableCell(_ text: String, bold: Bool = false, fontSize: CGFloat = 12) -> NSAttributedString {
-        let font = bold ? NSFont.boldSystemFont(ofSize: fontSize) : NSFont.systemFont(ofSize: fontSize)
-        let (source, mathParts) = extractInlineMath(text)
-        guard let parsed = try? AttributedString(
-            markdown: source,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) else {
-            return NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.labelColor])
+        let style: TextStyle = bold ? .tableHeader : .tableCell
+        return cached(cellCache, text, fontSize: fontSize, style: style) {
+            buildProse(text, fontSize: fontSize, style: style)
         }
-        let result = NSMutableAttributedString(attributedString: NSAttributedString(parsed))
-        result.addAttributes([.font: font, .foregroundColor: NSColor.labelColor],
-                             range: NSRange(location: 0, length: result.length))
-        substituteInlineMath(in: result, parts: mathParts, fontSize: fontSize)
-        return result
     }
 
     static func searchableStrings(for message: ChatMessage) -> [String] {
@@ -221,11 +48,20 @@ enum MarkdownRenderer {
 
     // Bounded: streaming produces a new string per tick, so uncapped caches would
     // fill with thousands of one-off intermediate entries.
-    private static let proseCache: NSCache<NSString, NSAttributedString> = {
+    private static let proseCache = textCache(limit: 256)
+    private static let cellCache = textCache(limit: 256)
+    private static let reasoningCache = textCache(limit: 64)
+    private static let pasteableCache = textCache(limit: 64)
+
+    private static func textCache(limit: Int) -> NSCache<NSString, NSAttributedString> {
         let cache = NSCache<NSString, NSAttributedString>()
-        cache.countLimit = 256
+        cache.countLimit = limit
         return cache
-    }()
+    }
+
+    private enum TextStyle: String {
+        case prose, tableHeader, tableCell
+    }
 
     /// The current appearance is part of every render-cache key: label colors are
     /// dynamic and resolve at draw time, but math images are BITMAPS with the
@@ -244,12 +80,6 @@ enum MarkdownRenderer {
         ]))
         return withCaret
     }
-
-    private static let reasoningCache: NSCache<NSString, NSAttributedString> = {
-        let cache = NSCache<NSString, NSAttributedString>()
-        cache.countLimit = 64
-        return cache
-    }()
 
     /// The model's thinking: the same markdown pass as prose, recolored to read
     /// as subordinate to the answer.
@@ -286,16 +116,17 @@ enum MarkdownRenderer {
         _ cache: NSCache<NSString, NSAttributedString>,
         _ markdown: String,
         fontSize: CGFloat,
+        style: TextStyle = .prose,
         build: () -> NSAttributedString
     ) -> NSAttributedString {
-        let key = "\(appearanceKey)|\(fontSize)|\(markdown)" as NSString
+        let key = "\(appearanceKey)|\(fontSize)|\(style.rawValue)|\(markdown)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let built = build()
         cache.setObject(built, forKey: key)
         return built
     }
 
-    private static func buildProse(_ markdown: String, fontSize: CGFloat) -> NSAttributedString {
+    private static func buildProse(_ markdown: String, fontSize: CGFloat, style: TextStyle = .prose) -> NSAttributedString {
         // Inline math is swapped for placeholder tokens before markdown parsing
         // (so the parser can't mangle it), then replaced with rendered attachments.
         let (source, mathParts) = extractInlineMath(markdown)
@@ -304,7 +135,7 @@ enum MarkdownRenderer {
         let scale = fontSize / NSFont.systemFontSize
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false,
-            interpretedSyntax: .full,
+            interpretedSyntax: style == .prose ? .full : .inlineOnlyPreservingWhitespace,
             failurePolicy: .returnPartiallyParsedIfPossible
         )
         guard let parsed = try? AttributedString(markdown: source, options: options) else {
@@ -313,7 +144,8 @@ enum MarkdownRenderer {
 
         let result = NSMutableAttributedString()
         var previousBlockID: Int?
-        var previousListItemID: Int?
+        var emittedListItems: Set<Int> = []
+        let headerScales: [Int: CGFloat] = [1: 1.35, 2: 1.2, 3: 1.1]
 
         for run in parsed.runs {
             var text = String(parsed[run.range].characters)
@@ -330,17 +162,21 @@ enum MarkdownRenderer {
 
             if let intent = run.presentationIntent {
                 blockID = intent.components.first?.identity
+                // Components run from inner to outer. Only the innermost
+                // list controls this item's marker. Ancestors add indentation.
                 for component in intent.components {
                     switch component.kind {
                     case .header(let level): headerLevel = level
                     case .codeBlock: isCodeBlock = true
                     case .blockQuote: isQuote = true
-                    case .orderedList: isOrdered = true; listDepth += 1
+                    case .orderedList:
+                        if listDepth == 0 { isOrdered = true }
+                        listDepth += 1
                     case .unorderedList: listDepth += 1
-                    case .listItem(let ordinal):
+                    case .listItem(let ordinal) where listItemID == nil:
                         listOrdinal = ordinal
                         listItemID = component.identity
-                    case .thematicBreak: text = "———"
+                    case .thematicBreak: text = "────────"
                     default: break
                     }
                 }
@@ -348,7 +184,6 @@ enum MarkdownRenderer {
 
             // Font: header size/bold, then code/emphasis traits on top.
             var font: NSFont
-            let headerScales: [Int: CGFloat] = [1: 1.35, 2: 1.2, 3: 1.1]
             if headerLevel > 0 {
                 let size = baseSize * (headerScales[headerLevel] ?? 1.05)
                 font = NSFont.boldSystemFont(ofSize: size)
@@ -360,7 +195,7 @@ enum MarkdownRenderer {
             if isCodeBlock || isInlineCode {
                 font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
             }
-            if inline.contains(.stronglyEmphasized) {
+            if style == .tableHeader || inline.contains(.stronglyEmphasized) {
                 font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
             }
             if inline.contains(.emphasized) {
@@ -368,12 +203,12 @@ enum MarkdownRenderer {
             }
 
             let paragraph = NSMutableParagraphStyle()
-            paragraph.paragraphSpacing = (headerLevel > 0 ? 8 : 6) * scale
+            paragraph.paragraphSpacing = (headerLevel > 0 ? 8 : listDepth > 0 ? 3 : 6) * scale
             paragraph.lineSpacing = 4 * scale
             if listDepth > 0 {
                 let indent = CGFloat(listDepth - 1) * 16 * scale
-                paragraph.firstLineHeadIndent = indent
                 paragraph.headIndent = indent + 16 * scale
+                paragraph.firstLineHeadIndent = listItemID.map(emittedListItems.contains) == true ? paragraph.headIndent : indent
             }
             if isQuote {
                 paragraph.firstLineHeadIndent += 10 * scale
@@ -401,13 +236,12 @@ enum MarkdownRenderer {
                 if previousBlockID != nil {
                     result.append(NSAttributedString(string: "\n", attributes: [.paragraphStyle: paragraph, .font: font]))
                 }
-                if let listItemID, listItemID != previousListItemID {
+                if let listItemID, emittedListItems.insert(listItemID).inserted {
                     let prefix = isOrdered ? "\(listOrdinal ?? 1). " : "•  "
                     var prefixAttributes = attributes
                     prefixAttributes[.font] = NSFont.systemFont(ofSize: baseSize)
                     prefixAttributes.removeValue(forKey: .backgroundColor)
                     result.append(NSAttributedString(string: prefix, attributes: prefixAttributes))
-                    previousListItemID = listItemID
                 }
                 previousBlockID = blockID
             }
@@ -438,12 +272,6 @@ enum MarkdownRenderer {
         CodeHighlighting.render(code, language: language, dark: dark, fontSize: fontSize)
     }
 
-    private static let pasteableCache: NSCache<NSString, NSAttributedString> = {
-        let cache = NSCache<NSString, NSAttributedString>()
-        cache.countLimit = 64
-        return cache
-    }()
-
     static func pasteableText(_ content: String, language: String? = nil, dark: Bool = true, fontSize: CGFloat) -> NSAttributedString {
         let key = "\(dark)|\(fontSize)|\(language ?? "")|\(content)" as NSString
         if let hit = pasteableCache.object(forKey: key) { return hit }
@@ -465,48 +293,36 @@ enum MarkdownRenderer {
 
     private struct InlineMath {
         let token: String
-        let latex: String
-        let original: String
-        let display: Bool
+        let formula: Formula
     }
 
-    // Consume code spans and escaped delimiters first, before matching math.
-    // Dollar math keeps its conservative heuristic so prices remain plain text.
-    private static let inlineMathPattern = try! NSRegularExpression(
-        pattern: #"(`+)[\s\S]*?\1(?!`)|\\[\\$]|\\\[([\s\S]*?)\\\]|(?<!\$)\$\$([\s\S]*?)\$\$(?!\$)|\\\(([^\n]*?)\\\)|(?<!\$)\$([^\s$](?:[^$\n]*[^\s$])?)\$(?!\$)"#
-    )
-
     private static func extractInlineMath(_ markdown: String) -> (String, [InlineMath]) {
-        guard markdown.contains("$") || markdown.contains(#"\("#) || markdown.contains(#"\["#) else { return (markdown, []) }
-        let text = markdown as NSString
-        var parts: [InlineMath] = []
-        let result = NSMutableString(string: markdown)
+        guard markdown.contains("$") || markdown.contains("\\") else { return (markdown, []) }
+        let matches = InlineMarkup(markdown).formulas
+        guard !matches.isEmpty else { return (markdown, []) }
         let prefix = "⟦MATH\(UUID().uuidString)"
-        let matches = inlineMathPattern.matches(in: markdown, range: NSRange(location: 0, length: text.length))
-        for match in matches.reversed() {
-            guard let group = (2...5).first(where: { match.range(at: $0).location != NSNotFound }) else { continue }
-            let range = match.range(at: group)
-            let content = text.substring(with: range)
-            if group == 5 {
-                let mathy = content.rangeOfCharacter(from: CharacterSet(charactersIn: "\\^_{}=")) != nil
-                    || content.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
-                guard mathy else { continue }
-            }
+        var source = ""
+        var parts: [InlineMath] = []
+        var start = markdown.startIndex
+        for (range, formula) in matches {
             let token = "\(prefix)\(parts.count)⟧"
-            parts.append(InlineMath(token: token, latex: content, original: text.substring(with: match.range), display: group <= 3))
-            // Regex ranges use UTF-16, including when emoji precede an equation.
-            result.replaceCharacters(in: match.range, with: token)
+            source += markdown[start..<range.lowerBound]
+            source += token
+            parts.append(InlineMath(token: token, formula: formula))
+            start = range.upperBound
         }
-        return (result as String, parts)
+        source += markdown[start...]
+        return (source, parts)
     }
 
     private static func substituteInlineMath(in result: NSMutableAttributedString, parts: [InlineMath], fontSize: CGFloat) {
         for part in parts {
             let range = (result.string as NSString).range(of: part.token)
             guard range.location != NSNotFound else { continue }
-            if let rendering = MathRenderer.render(part.latex, fontSize: fontSize, display: part.display) {
+            if let latex = part.formula.latex,
+               let rendering = MathRenderer.render(latex, fontSize: fontSize, display: part.formula.display) {
                 let image = rendering.image
-                let attachment = NSTextAttachment()
+                let attachment = MathAttachment()
                 attachment.image = image
                 attachment.bounds = CGRect(
                     x: 0,
@@ -519,9 +335,30 @@ enum MarkdownRenderer {
                                           range: NSRange(location: 0, length: replacement.length))
                 result.replaceCharacters(in: range, with: replacement)
             } else {
-                result.replaceCharacters(in: range, with: part.original)
+                result.replaceCharacters(in: range, with: part.formula.source)
             }
         }
+    }
+}
+
+/// AppKit wraps an attachment as a single character. Fit to a *whole* line,
+/// leaving space for punctuation, without shrinking it into the previous line.
+private final class MathAttachment: NSTextAttachment {
+    private func fitted(to line: CGRect) -> CGRect {
+        let available = line.width - 12
+        guard available > 0, bounds.width > line.width else { return bounds }
+        let scale = available / bounds.width
+        return bounds.applying(CGAffineTransform(scaleX: scale, y: scale))
+    }
+
+    override func attachmentBounds(for textContainer: NSTextContainer?, proposedLineFragment line: CGRect,
+                                   glyphPosition: CGPoint, characterIndex: Int) -> CGRect {
+        fitted(to: line)
+    }
+
+    override func attachmentBounds(for attributes: [NSAttributedString.Key: Any], location: any NSTextLocation,
+                                   textContainer: NSTextContainer?, proposedLineFragment line: CGRect, position: CGPoint) -> CGRect {
+        fitted(to: line)
     }
 }
 
@@ -692,6 +529,7 @@ struct SelectableText: NSViewRepresentable {
 struct AssistantMessageView: View {
     @Environment(\.chatTextSize) private var fontSize
     let text: String
+    let rowWidth: CGFloat
     var showCaret = false
     var find: MessageFind?
     /// Delta 4: the fade over just-revealed text. It lands on the LAST segment —
@@ -730,10 +568,10 @@ struct AssistantMessageView: View {
                     )
                 case .quote(let quote):
                     QuoteBlockView(text: quote, find: segmentFind)
-                case .table(let header, let rows):
-                    TableBlockView(header: header, rows: rows, cellFinds: finds[index])
-                case .math(let latex):
-                    MathBlockView(latex: latex)
+                case .table(let header, let rows, let alignment):
+                    TableBlockView(header: header, rows: rows, alignment: alignment, rowWidth: rowWidth, cellFinds: finds[index])
+                case .math(let formula):
+                    MathBlockView(formula: formula, rowWidth: rowWidth, find: segmentFind)
                 case .pasteable(let title, let language, let content):
                     PasteableBlockView(title: title, content: content, language: language, find: segmentFind)
                 }
@@ -831,18 +669,34 @@ struct CodeBlockView: View {
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .background(Theme.recessedHeader(dark: dark))
-            ScrollView(.horizontal, showsIndicators: false) {
-                SelectableText(
-                    attributed: MarkdownRenderer.highlightedCode(content, language: language, dark: dark, fontSize: fontSize),
-                    wraps: false, find: find, reveal: reveal
-                )
-                .padding(10)
-            }
+            CodeContent(
+                attributed: MarkdownRenderer.highlightedCode(content, language: language, dark: dark, fontSize: fontSize),
+                find: find, reveal: reveal
+            )
         }
         .background(Theme.recessedFill(dark: dark))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Theme.recessedBorder(dark: dark), lineWidth: 0.5))
         .padding(.vertical, 2)
+    }
+}
+
+/// Avoid a native scroll view per short snippet in long transcripts.
+private struct CodeContent: View {
+    let attributed: NSAttributedString
+    let find: TextFind?
+    var reveal: TextReveal?
+    var inset: CGFloat = 10
+
+    var body: some View {
+        let text = SelectableText(attributed: attributed, wraps: false, find: find, reveal: reveal)
+            .padding(.horizontal, inset)
+            .padding(.vertical, 10)
+        ViewThatFits(in: .horizontal) {
+            text
+            HorizontalOverflow { text }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -862,55 +716,117 @@ struct QuoteBlockView: View {
     }
 }
 
+/// A small fade at an overflowing edge makes panning discoverable even when
+/// macOS hides scroll bars. Remove it as soon as the last glyph is visible.
+private struct HorizontalOverflow<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+    @State private var edges: Edge.Set = []
+
+    var body: some View {
+        let scroll = ScrollView(.horizontal, content: content)
+            .scrollIndicatorsFlash(onAppear: true)
+        if #available(macOS 15, *) {
+            scroll.onScrollGeometryChange(for: Edge.Set.self) { geometry in
+                var overflow: Edge.Set = []
+                if geometry.visibleRect.minX > 1 { overflow.insert(.leading) }
+                if geometry.visibleRect.maxX + 1 < geometry.contentSize.width { overflow.insert(.trailing) }
+                return overflow
+            } action: { _, overflow in
+                edges = overflow
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    if edges.contains(.leading) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing).frame(width: 20)
+                    }
+                    Color.black
+                    if edges.contains(.trailing) {
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing).frame(width: 20)
+                    }
+                }
+            }
+        } else {
+            scroll
+        }
+    }
+}
+
 struct TableBlockView: View {
     @Environment(\.chatTextSize) private var fontSize
     let header: [String]
     let rows: [[String]]
+    let alignment: [MarkdownRenderer.ColumnAlignment]
+    let rowWidth: CGFloat
     /// One entry per cell, in `MarkdownRenderer.searchableStrings` order.
     var cellFinds: [TextFind?] = []
 
     var body: some View {
-        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow {
-                ForEach(Array(header.enumerated()), id: \.offset) { column, cell in
-                    cellView(cell, header: true, find: cellFind(row: nil, column: column))
-                }
-            }
-            Rectangle()
-                .fill(Color.primary.opacity(0.2))
-                .frame(height: 1)
-                .gridCellColumns(max(header.count, 1))
-            ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+        let table = layout()
+        let minimumWidth = table.widths.reduce(0) { $0 + $1 + 20 }
+        let grid = Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+            ForEach(table.rows.indices, id: \.self) { row in
                 GridRow {
-                    ForEach(Array(row.enumerated()), id: \.offset) { column, cell in
-                        cellView(cell, header: false, find: cellFind(row: rowIndex, column: column))
+                    ForEach(table.rows[row].indices, id: \.self) { column in
+                        let cell = table.rows[row][column]
+                        let align = columnAlignment(column)
+                        SelectableText(attributed: cell.text, find: cell.find)
+                            .frame(minWidth: table.widths[column], alignment: Alignment(horizontal: align, vertical: .top))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .gridColumnAlignment(align)
                     }
                 }
-                if rowIndex < rows.count - 1 {
+                if row < table.rows.count - 1 {
                     Rectangle()
-                        .fill(Color.primary.opacity(0.1))
-                        .frame(height: 0.5)
-                        .gridCellColumns(max(header.count, 1))
+                        .fill(Color.primary.opacity(row == 0 ? 0.2 : 0.1))
+                        .frame(height: row == 0 ? 1 : 0.5)
+                        .gridCellColumns(table.widths.count)
                 }
             }
         }
         .padding(.vertical, 2)
-    }
-
-    private func cellView(_ text: String, header: Bool, find: TextFind?) -> some View {
-        SelectableText(attributed: MarkdownRenderer.tableCell(text, bold: header, fontSize: fontSize), find: find)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-    }
-
-    /// Cells are numbered header-first, then row by row — the order
-    /// `MarkdownRenderer.searchableStrings` emits them in.
-    private func cellFind(row: Int?, column: Int) -> TextFind? {
-        var index = column
-        if let row {
-            index += header.count + rows.prefix(row).reduce(0) { $0 + $1.count }
+        // Adding a scroller to every small table re-lays out the transcript
+        // when the composer grows by a line.
+        if minimumWidth > rowWidth {
+            HorizontalOverflow { grid.frame(width: minimumWidth) }
+        } else {
+            grid
         }
-        return cellFinds.indices.contains(index) ? cellFinds[index] : nil
+    }
+
+    private func columnAlignment(_ column: Int) -> HorizontalAlignment {
+        guard alignment.indices.contains(column) else { return .leading }
+        switch alignment[column] {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
+    }
+
+    private typealias Cell = (text: NSAttributedString, find: TextFind?)
+
+    /// Let prose wrap, but keep short values and whole equations intact.
+    /// Walk cells once in the same order used by FindCursor.
+    private func layout() -> (rows: [[Cell]], widths: [CGFloat]) {
+        var widths: [CGFloat] = []
+        var index = 0
+        let cells = ([header] + rows).enumerated().map { row, values in
+            values.enumerated().map { column, value -> Cell in
+                let text = MarkdownRenderer.tableCell(value, bold: row == 0, fontSize: fontSize)
+                var minimum = min(text.size().width, fontSize * 6)
+                text.enumerateAttribute(.attachment, in: NSRange(location: 0, length: text.length)) { attachment, _, _ in
+                    if let image = attachment as? NSTextAttachment {
+                        minimum = max(minimum, image.bounds.width * 0.8)
+                    }
+                }
+                if widths.count == column { widths.append(0) }
+                // NSTextField's borderless label cell still adds 2 pt on each side.
+                widths[column] = max(widths[column], ceil(minimum) + 4)
+                defer { index += 1 }
+                return (text, cellFinds.indices.contains(index) ? cellFinds[index] : nil)
+            }
+        }
+        return (cells, widths)
     }
 }
 
@@ -971,14 +887,10 @@ struct PasteableBlockView: View {
             Divider()
                 .overlay(Theme.liftedDivider(dark: dark))
             if isCode {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    SelectableText(
-                        attributed: MarkdownRenderer.pasteableText(content, language: detectedLanguage, dark: dark, fontSize: fontSize),
-                        wraps: false, find: find
-                    )
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                }
+                CodeContent(
+                    attributed: MarkdownRenderer.highlightedCode(content, language: detectedLanguage, dark: dark, fontSize: fontSize),
+                    find: find, inset: 12
+                )
             } else {
                 SelectableText(attributed: MarkdownRenderer.pasteableText(content, language: language, dark: dark, fontSize: fontSize), find: find)
                     .padding(.horizontal, 12)
@@ -995,23 +907,39 @@ struct PasteableBlockView: View {
     }
 }
 
+extension MarkdownRenderer.Formula {
+    func displayImage(fontSize: CGFloat) -> NSImage? {
+        guard let latex else { return nil }
+        return MarkdownRenderer.mathImage(latex, fontSize: fontSize * 1.25, display: true)
+    }
+}
+
 struct MathBlockView: View {
     @Environment(\.chatTextSize) private var fontSize
-    let latex: String
+    let formula: MarkdownRenderer.Formula
+    let rowWidth: CGFloat
+    let find: TextFind?
 
     var body: some View {
-        if let image = MarkdownRenderer.mathImage(latex, fontSize: fontSize * 1.25, display: true) {
-            GeometryReader { geometry in
-                ScrollView(.horizontal) {
+        if let image = formula.displayImage(fontSize: fontSize) {
+            // Fit modest overflow, keeping at least 70% of the display size.
+            // Longer equations stay full size and scroll horizontally.
+            Group {
+                if image.size.width * 0.7 <= rowWidth {
                     Image(nsImage: image)
-                        .frame(minWidth: geometry.size.width, alignment: .center)
-                        .padding(.vertical, 8)
+                        .resizable()
+                        .aspectRatio(image.size, contentMode: .fit)
+                        .frame(maxWidth: image.size.width)
+                } else {
+                    HorizontalOverflow { Image(nsImage: image).fixedSize() }
+                        .help("Scroll horizontally to see the rest of the equation")
                 }
             }
-            .frame(height: image.size.height + 16)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .accessibilityLabel(formula.source)
         } else {
-            // Explicit fallback: show the raw TeX rather than silently dropping it.
-            SelectableText(attributed: MarkdownRenderer.plain("$$\(latex)$$", monospaced: true, size: fontSize))
+            SelectableText(attributed: MarkdownRenderer.plain(formula.source, monospaced: true, size: fontSize), find: find)
         }
     }
 }

@@ -39,6 +39,7 @@ Use `--shot math <path> --dark` or `--light` to inspect the quadratic-formula an
 Use `--shot boxed <path> --dark` or `--light` for boxed answers, inline math, nested boxes, fractions and scripts. `--smoke-math` covers the boxed renderer without requiring XCTest or full Xcode.
 Use `--shot math-compat <path> --dark` or `--light` for the reported inverse-trigonometry formula, or `--shot math-gallery <path> --dark` or `--light` for matrices, equation tags, cases, chemistry and inline baselines. The math smoke check rasterizes 65 representative expressions through AppKit. To update the bundled renderer, follow `Tools/MathRenderer/README.md`; ordinary app builds do not need Node.js.
 Use `--shot code <path> --dark` or `--light` for a restored Python card alongside an ordinary copyable note.
+Use `--shot formatting <path> --dark -chatTextSize 25` for a restored reply mixing prices, operators, lists, aligned equations and a table. Use `--shot math-wide <path> --light -chatTextSize 32` to inspect paragraph, display and table overflow. The transcript shots use the same fixed panel width constraints as the app. The command-line size override lasts for that invocation.
 Use `--shot composer <path> --font-size 32 --dark` to inspect input alignment. Add `--draft-lines 3`, `--streaming`, or `--expanded` to check multiline input, the stop button, and the expanded editor. Check the smallest (11 pt), default (16 pt), and largest (32 pt) sizes.
 Add `--accent '#BF5AF2'` to check composer controls with a preset or custom theme color.
 

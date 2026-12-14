@@ -301,7 +301,7 @@ struct ChatView: View {
         let streamingID = store.isStreaming ? store.messages.last(where: { $0.role == .assistant })?.id : nil
         let revealingID: UUID? = store.reveal?.messageID
         let revealFade: TextReveal? = store.reveal?.fade
-        let bubbleMaxWidth = max(220, (transcriptWidth - 32) * 0.78)
+        let rowWidth = max(1, transcriptWidth - 32)
         let hits = findShown ? findHits : []
         let activeHit = hits.indices.contains(findIndex) ? hits[findIndex] : nil
         let matchedIDs = Set(hits.map(\.messageID))
@@ -366,7 +366,7 @@ struct ChatView: View {
                                 // outlives the NETWORK turn that streamingID
                                 // tracks — the reveal can still be typing.
                                 showCaret: id == streamingID || revealing,
-                                bubbleMaxWidth: bubbleMaxWidth,
+                                rowWidth: rowWidth,
                                 find: rowFind,
                                 reveal: revealing ? revealFade : nil,
                                 waitingStatus: waiting,
@@ -383,7 +383,7 @@ struct ChatView: View {
                         }
                         Color.clear.frame(height: 1).id("bottom")
                     }
-                    .padding(.top, 56)
+                    .padding(.top, findShown ? 96 : 56)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
                     // 5d: the restore reveal. Opacity/offset on the group only —
@@ -607,11 +607,12 @@ struct ChatView: View {
         .help(symbol == "chevron.up" ? "Previous match (⇧⌘G)" : "Next match (⌘G)")
     }
 
-    /// Transcript scrolls under the pills; the top 44pt fades out beneath them.
+    /// Keep scrolled content out of the header and fade it in below the controls.
     private var topFade: some View {
         VStack(spacing: 0) {
+            Color.clear.frame(height: findShown ? 80 : 40)
             LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                .frame(height: 44)
+                .frame(height: 16)
             Color.black
         }
     }
@@ -715,7 +716,7 @@ private struct MessageRow: View, Equatable {
     /// the transcript stays gated when a turn ends.
     var rerunnable = false
     let showCaret: Bool
-    let bubbleMaxWidth: CGFloat
+    let rowWidth: CGFloat
     /// Nil unless this message contains a ⌘F hit. Part of ==, so a row repaints
     /// when its own highlights change and stays gated otherwise.
     var find: MessageFind?
@@ -771,7 +772,7 @@ private struct MessageRow: View, Equatable {
             && lhs.waitingStatus == rhs.waitingStatus
             && lhs.waitingReasoning == rhs.waitingReasoning
             && lhs.capabilityAction == rhs.capabilityAction
-            && abs(lhs.bubbleMaxWidth - rhs.bubbleMaxWidth) < 0.5
+            && abs(lhs.rowWidth - rhs.rowWidth) < 0.5
     }
 
     var body: some View {
@@ -807,7 +808,7 @@ private struct MessageRow: View, Equatable {
                         Theme.bubbleFill(style: style, accentHex: accentHex, dark: scheme == .dark),
                         in: RoundedRectangle(cornerRadius: 18, style: .continuous)
                     )
-                    .frame(maxWidth: bubbleMaxWidth, alignment: .trailing)
+                    .frame(maxWidth: max(220, rowWidth * 0.78), alignment: .trailing)
                 }
                 .frame(maxWidth: .infinity, alignment: .trailing)
                 // Only when this bubble is the last thing in the transcript, i.e.
@@ -833,7 +834,7 @@ private struct MessageRow: View, Equatable {
                         ReasoningDisclosure(text: reasoning)
                     }
                     AssistantMessageView(
-                        text: message.text, showCaret: showCaret, find: find, reveal: reveal
+                        text: message.text, rowWidth: rowWidth, showCaret: showCaret, find: find, reveal: reveal
                     )
                     // Always visible once the response is complete; occupies its
                     // space during streaming (opacity only) so finishing never

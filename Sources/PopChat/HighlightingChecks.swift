@@ -61,6 +61,11 @@ func highlightingCardFits(in view: NSView) -> Bool {
 @MainActor
 func runHighlightingChecks() -> Never {
     var log = CheckLog()
+    let indented = "<pasteable title='Indented' language='python'>\n    return 42\n</pasteable>"
+    if case .pasteable(let title, let language, let content) = MarkdownRenderer.segments(indented).first {
+        log.check("copyable cards preserve first-line indentation and quoted metadata",
+                  title == "Indented" && language == "python" && content == "    return 42")
+    } else { log.check("indented copyable card parses", false) }
     let python = "from collections import deque\n\nclass BFS:\n    def search(self, start):\n        return [start, None, True, 42, \"🧮 <tag> &amp; é\"] # comment\n"
     let oldCard = "<pasteable title=\"BFS search class\">\n\(python)</pasteable>"
     let segments = MarkdownRenderer.segments(oldCard)
