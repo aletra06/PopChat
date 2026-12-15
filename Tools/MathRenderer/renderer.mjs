@@ -119,7 +119,9 @@ export function render(source, fontSize, display, color) {
     for (const path of adaptor.tags(svg, 'path')) {
       if (adaptor.getAttribute(path, 'data-c') !== undefined) adaptor.setAttribute(path, 'stroke-width', String(output.options.blacker));
     }
-    const markup = adaptor.outerHTML(svg);
+    // AppKit reads standalone SVG as XML. HTML serialization leaves literal
+    // less-than signs in MathJax's data-latex attributes.
+    const markup = adaptor.serializeXML(svg);
     if (markup.length > 2000000) return null;
     // In particular, prevent a color value from smuggling an external SVG paint
     // server URL into AppKit. All supported glyphs are self-contained paths.

@@ -156,6 +156,8 @@ func runMathChecks() -> Never {
     log.check("ordinary parentheses and brackets stay text", attachments(MarkdownRenderer.attributedProse("(hello) and [world]")).isEmpty)
     log.check("unsupported commands preserve original source", MarkdownRenderer.attributedProse(#"Keep \(\notARealCommand{x}\) visible."#).string.contains(#"\(\notARealCommand{x}\)"#))
     log.check("table math renders", attachments(MarkdownRenderer.tableCell(#"\(x^2\) and $y$"#)).count == 2)
+    log.check("less-than sign renders in a table cell",
+              attachments(MarkdownRenderer.tableCell(#"\(<0\)"#)).count == 1)
     let mixed = MarkdownRenderer.segments(formattingExample)
     let table = mixed.first { if case .table = $0 { return true }; return false }
     if let table {
