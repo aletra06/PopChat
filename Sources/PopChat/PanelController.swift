@@ -152,6 +152,7 @@ final class PanelController: NSObject, NSWindowDelegate {
             // Visible but the app is unfocused (pinned mode — deactivation hides
             // everything else): the hotkey pulls focus back first; a second
             // press then dismisses.
+            prepareCodex()
             panel.makeKeyAndOrderFront(nil)
             state.focusBump += 1
         }
@@ -168,6 +169,53 @@ final class PanelController: NSObject, NSWindowDelegate {
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
+    // Only the real app opts in. Building an offscreen panel or running a
+    // local UI check must never launch the user's Codex.
+    func enableCodexWarmup() {
+        chatStore.codexServer = CodexAppServerClient.WarmServer()
+        prepareCodex()
+        // After Stop or a failed turn there may be no child to reuse.
+        chatStore.$isStreaming
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self] _ in self?.prepareCodex() }
+            .store(in: &cancellables)
+        let preferences = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
+            .map { _ in () }
+        providerStore.objectWillChange
+            .merge(with: preferences)
+            .receive(on: DispatchQueue.main)
+            .map { [weak self] in self?.codexSelection }
+            .prepend(codexSelection)
+            .removeDuplicates()
+            .dropFirst()
+            .debounce(for: .milliseconds(250), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.prepareCodex() }
+            .store(in: &cancellables)
+    }
+
+    private struct CodexSelection: Equatable {
+        let model: String
+        let webSearch: Bool
+        let path: String?
+    }
+
+    private var codexSelection: CodexSelection? {
+        guard providerStore.selectedProvider?.kind == .codexAppServer,
+              !providerStore.currentModel.isEmpty else { return nil }
+        return CodexSelection(model: providerStore.currentModel, webSearch: ChatStore.webSearchEnabled,
+                              path: UserDefaults.standard.string(forKey: CodexAppServerClient.executablePathKey))
+    }
+
+    private func prepareCodex() {
+        guard let server = chatStore.codexServer else { return }
+        if let selection = codexSelection {
+            server.prepare(webSearch: selection.webSearch)
+        } else {
+            server.reset()
+        }
+    }
+
     // Summon: fade + scale 0.97→1 + rise from 8pt below. Dismiss: quick fade with
     // a slight shrink. The scale/rise is a Core Animation transform on the content
     // layer — NEVER animate the real window frame: every frame of a window resize
@@ -175,6 +223,7 @@ final class PanelController: NSObject, NSWindowDelegate {
     // hitch with long transcripts). Both collapse to opacity-only under Reduce
     // Motion.
     func show() {
+        prepareCodex()
         isHiding = false
         if chatStore.messages.isEmpty {
             setContentHeight(lastCompactHeight ?? Self.compactMinHeight, animated: false)

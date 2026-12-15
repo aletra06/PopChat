@@ -4,6 +4,13 @@ import KeyboardShortcuts
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let warmCodex: Bool
+
+    init(warmCodex: Bool) {
+        self.warmCodex = warmCodex
+        super.init()
+    }
+
     private var statusItem: NSStatusItem!
     private let providerStore = ProviderStore()
     private let shortcutStore = ShortcutStore()
@@ -58,14 +65,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // the critical path, so the first hotkey press shows a warm panel.
         DispatchQueue.main.async { [weak self] in
             self?.panelController.prewarm()
+            if self?.warmCodex == true { self?.panelController.enableCodexWarmup() }
             self?.presentLaunchUI(loginItem: loginItem)
         }
 
-        // Not in the prewarm block: launch has nothing to gain from it, and the
-        // check has no deadline. Nothing else reaches the network this early.
+        // The update check has no deadline and can wait until after launch.
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
             MainActor.assumeIsolated { self?.updateChecker.checkIfDue() }
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        panelController.chatStore.stop()
+        panelController.chatStore.codexServer?.reset()
     }
 
     // MARK: - Being findable at all

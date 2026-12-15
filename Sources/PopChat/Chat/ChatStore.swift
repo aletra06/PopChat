@@ -80,6 +80,7 @@ final class ChatStore: ObservableObject {
 
     private let providerStore: ProviderStore
     private let shortcutStore: ShortcutStore
+    var codexServer: CodexAppServerClient.WarmServer?
     private var streamTask: Task<Void, Never>?
 
     // Streaming reveal: partial snapshots land in `streamTarget`; a drain task
@@ -331,7 +332,9 @@ final class ChatStore: ObservableObject {
                 sessionID: conversationID.uuidString.lowercased()
             )
         case .codexAppServer:
-            stream = CodexAppServerClient.run(history: history, config: config, webSearch: codexWebSearch)
+            stream = CodexAppServerClient.run(
+                history: history, config: config, webSearch: codexWebSearch, warmServer: codexServer
+            )
         case .openAICompatible:
             stream = OpenAIChatClient.run(history: history, config: config, webAccess: webAccess)
         }

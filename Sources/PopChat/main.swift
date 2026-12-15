@@ -287,6 +287,21 @@ if CommandLine.arguments.contains("--smoke-typewriter") {
     exit(failures.isEmpty ? 0 : 1)
 }
 
+if let flag = CommandLine.arguments.firstIndex(of: "--smoke-codex-warm") {
+    let args = CommandLine.arguments
+    guard args.indices.contains(flag + 1) else {
+        print("Pass Tools/fake-codex-warm or --live with POPCHAT_MODEL set")
+        exit(1)
+    }
+    let path = args[flag + 1]
+    let model = ProcessInfo.processInfo.environment["POPCHAT_MODEL"] ?? ""
+    guard path != "--live" || !model.isEmpty else { exit(1) }
+    Task {
+        await runCodexWarmChecks(executable: path == "--live" ? nil : URL(fileURLWithPath: path), model: model)
+    }
+    RunLoop.main.run()
+}
+
 // User-installed Codex app-server check (no UI, no model turn/quota use):
 //   .build/debug/PopChat --check-codex-app-server
 if CommandLine.arguments.contains("--check-codex-app-server") {
@@ -3036,7 +3051,7 @@ if CommandLine.arguments.contains("--smoke-providers") {
 //   .build/debug/PopChat --smoke-firstrun
 // (a GUI harness: it takes key window, so don't run it beside the others.)
 if CommandLine.arguments.contains("--smoke-firstrun") {
-    let launchDelegate = MainActor.assumeIsolated { AppDelegate() }
+    let launchDelegate = MainActor.assumeIsolated { AppDelegate(warmCodex: false) }
     MainActor.assumeIsolated {
         let app = NSApplication.shared
         app.delegate = launchDelegate
@@ -3101,7 +3116,7 @@ if CommandLine.arguments.contains("--smoke-firstrun") {
 
 // NSApplication.delegate is held unowned — the top-level constant keeps it alive
 // for the app's lifetime.
-let delegate = MainActor.assumeIsolated { AppDelegate() }
+let delegate = MainActor.assumeIsolated { AppDelegate(warmCodex: true) }
 
 MainActor.assumeIsolated {
     let app = NSApplication.shared

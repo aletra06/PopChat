@@ -331,28 +331,169 @@ enum CodexAppServerClient {
         )
     }
 
+    /// One process per PopChat window, with exclusive ownership during a turn.
+    /// The model and effort are thread/turn parameters. Only the executable and
+    /// search setting affect the child before a message is sent.
+    final class WarmServer: @unchecked Sendable {
+        private let lock = NSLock()
+        private let idleTimeout: TimeInterval
+        private var current: Slot?
+        private var busy = false
+        private var expiry: DispatchSourceTimer?
+        private var deadline: DispatchTime = .distantFuture
+
+        init(idleTimeout: TimeInterval = 15 * 60) {
+            self.idleTimeout = idleTimeout
+        }
+
+        fileprivate struct Settings: Equatable {
+            let webSearch: Bool
+            let executableOverride: URL?
+            let configuredPath = UserDefaults.standard.string(forKey: executablePathKey)
+        }
+
+        /// Startup and the next turn share a serial queue. A send during
+        /// startup joins the work already in progress, without blocking AppKit.
+        fileprivate final class Slot: Sendable {
+            let settings: Settings
+            let queue = DispatchQueue(label: "com.chenle.PopChat.codex-server", qos: .userInitiated)
+            let holder = SessionHolder()
+
+            init(_ settings: Settings) { self.settings = settings }
+
+            // The serial queue owns the protocol stream. This flag only tells
+            // prepare whether another speculative attempt would be useful.
+            private let startup = DispatchGroup()
+
+            var isStartingOrReady: Bool {
+                startup.wait(timeout: .now()) == .timedOut || holder.active?.isRunning == true
+            }
+
+            func prepare() {
+                startup.enter()
+                queue.async { [self] in
+                    defer { startup.leave() }
+                    guard !holder.isStopped,
+                          let executable = settings.executableOverride ?? executableURL(),
+                          !holder.isStopped else { return }
+                    do {
+                        let session = try Session(executable: executable, webSearch: settings.webSearch)
+                        holder.set(session)
+                        try session.withDeadline(15) {
+                            try session.initialize()
+                            _ = try readChatGPTAccount(session)
+                        }
+                    } catch {
+                        // A speculative failure is silent. Send will use the
+                        // normal cold path and report any persistent error.
+                        holder.detach()?.stop()
+                    }
+                }
+            }
+        }
+
+        func prepare(webSearch: Bool, executableOverride: URL? = nil) {
+            let settings = Settings(webSearch: webSearch, executableOverride: executableOverride)
+            lock.lock()
+            defer { lock.unlock() }
+            if let current, current.settings == settings, !current.holder.isStopped,
+               busy || current.isStartingOrReady {
+                if !busy { scheduleExpiry(for: current) }
+                return
+            }
+            discardIdle()
+            let slot = Slot(settings)
+            current = slot
+            slot.prepare()
+            scheduleExpiry(for: slot)
+        }
+
+        fileprivate func checkout(_ settings: Settings) -> Slot {
+            lock.lock()
+            defer { lock.unlock() }
+            expiry?.cancel()
+            expiry = nil
+            let slot: Slot
+            if !busy, let current, current.settings == settings {
+                slot = current
+            } else {
+                discardIdle()
+                slot = Slot(settings)
+                current = slot
+            }
+            busy = true
+            return slot
+        }
+
+        /// Give every turn its own cancellation handle. A late cancellation
+        /// of the old stream must never terminate a later request.
+        fileprivate func finish(_ slot: Slot, reusable: Bool) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard current === slot else { return }
+            current = nil
+            busy = false
+            guard reusable, let session = slot.holder.detach() else { return }
+            session.onMessage = nil
+            let next = Slot(slot.settings)
+            next.holder.set(session)
+            current = next
+            scheduleExpiry(for: next)
+        }
+
+        private func scheduleExpiry(for slot: Slot) {
+            expiry?.cancel()
+            let timer = DispatchSource.makeTimerSource()
+            deadline = .now() + idleTimeout
+            timer.schedule(deadline: deadline)
+            timer.setEventHandler { [weak self, weak slot] in
+                guard let self, let slot else { return }
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                if self.current === slot, !self.busy, self.deadline <= .now() { self.discardIdle() }
+            }
+            expiry = timer
+            timer.resume()
+        }
+
+        // Called with lock held. Changing settings retires an active child
+        // after its reply, without interrupting the reply.
+        private func discardIdle() {
+            expiry?.cancel()
+            expiry = nil
+            if !busy { current?.holder.stop() }
+            current = nil
+            busy = false
+        }
+
+        func reset() {
+            lock.lock()
+            discardIdle()
+            lock.unlock()
+        }
+
+        deinit { reset() }
+    }
+
     static func run(
         history: [OpenAIChatClient.WireMessage],
         config: ProviderConfig,
         webSearch: Bool = false,
         executableOverride: URL? = nil,
+        warmServer: WarmServer? = nil,
         inactivityTimeout: TimeInterval = 300
     ) -> AsyncStream<ChatStreamEvent> {
         AsyncStream { continuation in
-            let holder = SessionHolder()
+            let settings = WarmServer.Settings(webSearch: webSearch, executableOverride: executableOverride)
+            let slot = warmServer?.checkout(settings) ?? WarmServer.Slot(settings)
+            let holder = slot.holder
             let effectiveTimeout = max(inactivityTimeout, 0.05)
             let watchdog = InactivityWatchdog(timeout: effectiveTimeout) {
                 holder.stop()
             }
-            // The entire JSONL transport is synchronous/blocking by design. Give
-            // each live turn a dedicated GCD queue rather than occupying a Swift
-            // concurrency cooperative-pool thread for the duration of the reply.
-            let queue = DispatchQueue(
-                label: "com.chenle.PopChat.codex-app-server.turn.\(UUID().uuidString)",
-                qos: .userInitiated
-            )
-            queue.async {
-                runTurn(
+            slot.queue.async {
+                let reusable = runTurn(
+                    keepWarm: warmServer != nil,
                     history: history,
                     config: config,
                     webSearch: webSearch,
@@ -363,6 +504,7 @@ enum CodexAppServerClient {
                     continuation: continuation
                 )
                 watchdog.cancel()
+                warmServer?.finish(slot, reusable: reusable)
                 holder.stop()
                 continuation.finish()
             }
@@ -374,6 +516,7 @@ enum CodexAppServerClient {
     }
 
     private static func runTurn(
+        keepWarm: Bool,
         history: [OpenAIChatClient.WireMessage],
         config: ProviderConfig,
         webSearch: Bool,
@@ -382,32 +525,27 @@ enum CodexAppServerClient {
         holder: SessionHolder,
         watchdog: InactivityWatchdog,
         continuation: AsyncStream<ChatStreamEvent>.Continuation
-    ) {
+    ) -> Bool {
         do {
-            // A fresh child per turn means seconds of silence before the first
-            // token — say what is happening or the app reads as frozen. These
-            // are `.status` (transient, shown in the waiting row), not
-            // `.activity` (permanent transcript rows).
-            continuation.yield(.status("Starting Codex…"))
+            try holder.checkCancellation()
             guard let executable = executableOverride ?? executableURL() else {
                 throw ClientError(message: missingMessage, reason: .missing)
             }
-            try holder.checkCancellation()
-            let session = try Session(
-                executable: executable,
-                webSearch: webSearch,
-                onMessage: { watchdog.kick() }
-            )
-            holder.set(session)
-            defer { session.stop() }
-            // The watchdog's clock starts when it is CONSTRUCTED, which is before
-            // this queue was even scheduled and before the child was spawned.
-            // Resolving the executable and launching Codex (cold start, Gatekeeper
-            // scan on first run) is not the process being unresponsive — start
-            // measuring silence only now that it is actually up.
+            let session: Session
+            if let prepared = holder.active, prepared.isReady(at: executable) {
+                session = prepared
+            } else {
+                holder.detach()?.stop()
+                try holder.checkCancellation()
+                continuation.yield(.status("Starting Codex…"))
+                session = try Session(executable: executable, webSearch: webSearch)
+                holder.set(session)
+                watchdog.kick()
+                try session.initialize()
+                _ = try readChatGPTAccount(session)
+            }
+            session.onMessage = { watchdog.kick() }
             watchdog.kick()
-            try session.initialize()
-            _ = try readChatGPTAccount(session)
             try holder.checkCancellation()
 
             let split = try splitHistory(history)
@@ -484,8 +622,7 @@ enum CodexAppServerClient {
                 let summary = reasoningSummary.snapshot
                 return summary.isEmpty ? reasoningRaw.snapshot : summary
             }
-            var finished = false
-            while !finished, let message = try session.nextMessage() {
+            while let message = try session.nextMessage() {
                 try holder.checkCancellation()
                 if message["id"]?.intValue == turnRequestID {
                     _ = try responseResult(message, method: "turn/start")
@@ -493,6 +630,8 @@ enum CodexAppServerClient {
                 }
                 guard let method = message["method"]?.stringValue,
                       let params = message["params"]?.objectValue else { continue }
+                // Unsubscribed threads can still emit late events.
+                if let source = params["threadId"]?.stringValue, source != threadID { continue }
                 switch method {
                 case "item/agentMessage/delta":
                     if let delta = params["delta"]?.stringValue {
@@ -590,21 +729,24 @@ enum CodexAppServerClient {
                             ?? "Codex app-server turn failed (status: \(status))."
                         continuation.yield(.error(friendlyError(message)))
                     }
-                    finished = true
+                    // A cleanup failure retires the child without turning an
+                    // already completed reply into a user-facing error.
+                    return keepWarm && status == "completed" && !holder.isStopped
+                        && session.unsubscribe(threadID)
                 default:
                     continue
                 }
             }
-            if !finished, watchdog.didTimeOut {
+            if watchdog.didTimeOut {
                 continuation.yield(.error(timeoutMessage(inactivityTimeout)))
-            } else if !finished, !holder.isStopped {
+            } else if !holder.isStopped {
                 continuation.yield(.error("Codex app-server exited before the response completed. Update Codex and try again."))
             }
         } catch is CancellationError {
             if watchdog.didTimeOut {
                 continuation.yield(.error(timeoutMessage(inactivityTimeout)))
             }
-            return
+            return false
         } catch let error as ClientError {
             if watchdog.didTimeOut {
                 continuation.yield(.error(timeoutMessage(inactivityTimeout)))
@@ -618,6 +760,7 @@ enum CodexAppServerClient {
                 continuation.yield(.error("Codex app-server failed: \(error.localizedDescription)"))
             }
         }
+        return false
     }
 
     /// Assembly key for a reasoning delta: the item id plus the part index the
@@ -701,12 +844,12 @@ enum CodexAppServerClient {
 
     private static let missingMessage = "Codex is not installed or PopChat cannot find it. Install Codex yourself and run `codex login`. If it is already installed, run `which codex` in Terminal and paste the result into the Codex path field in Settings → Providers."
 
-    private struct Account: Sendable {
+    fileprivate struct Account: Sendable {
         var email: String?
         var plan: String?
     }
 
-    private static func readChatGPTAccount(_ session: Session) throws -> Account {
+    fileprivate static func readChatGPTAccount(_ session: Session) throws -> Account {
         let response = try session.request(method: "account/read", params: ["refreshToken": .bool(false)])
         let result = try responseResult(response, method: "account/read")
         guard let account = result["account"]?.objectValue else {
@@ -912,6 +1055,18 @@ private final class SessionHolder: @unchecked Sendable {
     private var session: Session?
     private var stopped = false
 
+    var active: Session? {
+        lock.lock(); defer { lock.unlock() }
+        return session
+    }
+
+    func detach() -> Session? {
+        lock.lock(); defer { lock.unlock() }
+        let active = session
+        session = nil
+        return active
+    }
+
     func set(_ session: Session) {
         lock.lock()
         if stopped {
@@ -1012,7 +1167,8 @@ private final class Session: @unchecked Sendable {
     private let input = Pipe()
     private let output = Pipe()
     private let errorOutput = Pipe()
-    private let onMessage: @Sendable () -> Void
+    // Accessed only by the serial worker that owns this session.
+    var onMessage: (@Sendable () -> Void)?
     private let stateLock = NSLock()
     private var stopped = false
     private var stderrData = Data()
@@ -1028,9 +1184,8 @@ private final class Session: @unchecked Sendable {
         signal(SIGPIPE, SIG_IGN)
     }()
 
-    init(executable: URL, webSearch: Bool = false, onMessage: @escaping @Sendable () -> Void = {}) throws {
+    init(executable: URL, webSearch: Bool = false) throws {
         _ = Session.ignoreSIGPIPE
-        self.onMessage = onMessage
         process.executableURL = executable
         // The app-server is used only as a model transport. Disable Codex's
         // machine/connector tool surfaces at process startup as well as using a
@@ -1042,7 +1197,7 @@ private final class Session: @unchecked Sendable {
         // read-only and `networkAccess: false` — and Codex owns its own tool
         // loop, so this switch is the only web access this provider can have.
         // It therefore follows PopChat's globe toggle instead of being pinned
-        // off; a fresh process per turn is what makes that a launch argument.
+        // off. Changing the toggle retires the previous process.
         // The key is an ENUM (`disabled`/`cached`/`indexed`/`live`) and Codex
         // refuses to start on an unknown variant, so this is not a Bool spelled
         // as a string: `live` is what `codex --search` sets, the native
@@ -1094,6 +1249,40 @@ private final class Session: @unchecked Sendable {
         }
     }
 
+    /// Limit speculative startup, stale connections, and cleanup separately
+    /// from the longer inactivity budget for actual model output.
+    func withDeadline(_ seconds: TimeInterval, _ body: () throws -> Void) throws {
+        let timeout = InactivityWatchdog(timeout: seconds) { [weak self] in self?.stop() }
+        defer { timeout.cancel() }
+        try body()
+    }
+
+    var isRunning: Bool { process.isRunning }
+
+    func isReady(at executable: URL) -> Bool {
+        guard process.executableURL?.path == executable.path, process.isRunning else { return false }
+        do {
+            // Recheck the account before putting any history on an idle pipe.
+            try withDeadline(3) { _ = try CodexAppServerClient.readChatGPTAccount(self) }
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func unsubscribe(_ threadID: String) -> Bool {
+        do {
+            try withDeadline(1) {
+                let response = try request(method: "thread/unsubscribe", params: ["threadId": .string(threadID)])
+                _ = try CodexAppServerClient.responseResult(response, method: "thread/unsubscribe")
+            }
+            bufferedMessages.removeAll()
+            return true
+        } catch {
+            return false
+        }
+    }
+
     func initialize() throws {
         let response = try request(method: "initialize", params: [
             "clientInfo": .object([
@@ -1140,12 +1329,12 @@ private final class Session: @unchecked Sendable {
         stateLock.lock()
         guard !stopped else { stateLock.unlock(); return }
         stopped = true
+        stateLock.unlock()
         // Do not close stdin from this thread while the worker may be inside a
         // FileHandle write. Terminating the child closes its pipe endpoints and
         // wakes the blocking stdout read without risking fd-close/reuse races.
         if process.isRunning { process.terminate() }
         errorOutput.fileHandleForReading.readabilityHandler = nil
-        stateLock.unlock()
     }
 
     private func send(_ object: JSONObject) throws {
@@ -1176,7 +1365,7 @@ private final class Session: @unchecked Sendable {
                 guard !line.isEmpty else { continue }
                 do {
                     let message = try JSONDecoder().decode(JSONObject.self, from: Data(line))
-                    onMessage()
+                    onMessage?()
                     return message
                 } catch {
                     throw CodexAppServerClient.ClientError(

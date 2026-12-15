@@ -31,6 +31,7 @@ POPCHAT_API_KEY=… .build/debug/PopChat --smoke-search       # tool-calling loo
 .build/debug/PopChat --smoke-scroll                         # transcript scroll perf
 .build/debug/PopChat --smoke-find                           # find-in-chat behavior
 POPCHAT_MODEL=gpt-6.1-sol .build/debug/PopChat --smoke-codex-app-server # live Codex streaming turn
+POPCHAT_MODEL=gpt-6.3-astra .build/debug/PopChat --smoke-codex-warm --live # two live turns, setup and first text timing
 ```
 
 `--smoke-persist`, `--smoke-history`, `--smoke-minsize`, `--smoke-pasteable`, `--smoke-providers`, `--smoke-accent`, `--smoke-typewriter`, `--chatgpt-login` and `--smoke-chatgpt` cover the rest. `--check-codex-app-server` checks the installed Codex, ChatGPT login and available model catalog without starting a model turn; `--smoke-codex-refresh-coalescing` verifies overlapping checks share one process. `--shot <settings|general|switcher|transcript|thinking|accent> <path> [--dark|--light]` renders a view to PNG in-process (`transcript` forces a solid panel — glass has no backdrop to composite against offscreen — and seeds itself through `ConversationStore.save` so the shot exercises the real restore path).
@@ -57,17 +58,20 @@ Four more need neither network nor GUI, plus one that drives the real composer:
 .build/debug/PopChat --smoke-recall        # ↑/↓ prompt recall through real arrow-key events (GUI)
 ```
 
-Three harnesses drive a fake app-server instead of the real one, so they cost no subscription quota and need no Codex install:
+Four harnesses drive a fake app-server instead of the real one, so they cost no subscription quota and need no Codex install:
 
 ```sh
 .build/debug/PopChat --smoke-codex-app-server-streaming    Tools/fake-codex-stream
 .build/debug/PopChat --smoke-codex-app-server-timeout      Tools/fake-codex-stall
 .build/debug/PopChat --smoke-codex-app-server-backpressure Tools/fake-codex-wedge
+.build/debug/PopChat --smoke-codex-warm                   Tools/fake-codex-warm
 ```
 
 They guard, in order: turn assembly and notification ordering (both agent messages must survive, the first delta must not wait on the `turn/start` response, a replayed `item/completed` must not duplicate its item, and a `willRetry` error must drop the aborted in-flight partial and surface a retry status rather than gluing the re-stream onto it in silence — plus the same three rules for reasoning: summary parts of one item stay separate thoughts, raw reasoning loses to a summary, and a retry drops the aborted thinking); recovery from a process that goes silent mid-turn; and the rule that a process which stops draining its stdin cannot wedge PopChat — never hold a lock across the blocking write, or Stop and the watchdog both block behind it.
 
-Two rules when running these:
+The warm-server check compares process and thread IDs across model changes. It also checks late notifications, web search changes, recovery after exit, cancellation, timeout and idle expiry.
+
+Rules when running these:
 
 - Each GUI harness builds a real key window, so **run them one at a time**, not back-to-back — otherwise they fight over key status and stray keystrokes land in the wrong field, failing spuriously.
 - The performance harnesses fail on main-thread stalls, so run `--smoke-typing` and `--smoke-scroll` after touching the transcript, the composer or panel sizing.

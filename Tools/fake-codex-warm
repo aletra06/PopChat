@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Exercise PopChat's warm app-server against a strict, stateful JSONL peer."""
+import json
+import os
+import sys
+import time
+
+def emit(**message):
+    print(json.dumps(message), flush=True)
+
+search = "live" if 'web_search="live"' in sys.argv else "disabled"
+thread = None
+turns = 0
+initialized = False
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, params = msg["method"], msg["params"]
+    mid = msg.get("id")
+    if method == "initialize":
+        assert not initialized
+        initialized = True
+        emit(id=mid, result={})
+    elif method == "initialized":
+        continue
+    elif method == "account/read":
+        assert initialized
+        emit(id=mid, result={"account": {"type": "chatgpt"}})
+    elif method == "thread/start":
+        assert thread is None and params["ephemeral"] and params["sandbox"] == "read-only"
+        assert params["approvalPolicy"] == "never"
+        turns += 1
+        model = params["model"]
+        thread = str(turns)
+        emit(id=mid, result={"thread": {"id": thread}})
+    elif method == "turn/start":
+        assert params["threadId"] == thread and params["model"] == model
+        assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+        prompt = params["input"][0]["text"]
+        emit(id=mid, result={"turn": {"id": thread}})
+        if prompt == "slow":
+            time.sleep(0.7)
+        text = f'{os.getpid()} {turns} {model} {params["effort"]} {search}'
+        emit(method="item/agentMessage/delta", params={"threadId": thread, "itemId": "msg", "delta": text})
+        if prompt == "stall":
+            time.sleep(30)
+        emit(method="turn/completed", params={"threadId": thread, "turn": {"status": "completed"}})
+    elif method == "thread/unsubscribe":
+        assert params["threadId"] == thread
+        emit(id=mid, result={"status": "unsubscribed"})
+        if prompt == "exit":
+            sys.exit(0)
+        # This notification can arrive in the next turn's setup.
+        emit(method="item/agentMessage/delta", params={"threadId": thread, "itemId": "late", "delta": "STALE"})
+        thread = None
+    else:
+        sys.exit(f"unexpected method: {method}")
